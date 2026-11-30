@@ -36,7 +36,7 @@ add_subdirectory(path/to/submodule)
 # if using FetchContent
 FetchContent_Declare(BriefKAsten
   GIT_REPOSITORY https://github.com/niklas-uhl/BriefKAsten
-  GIT_TAG v0.2.1
+  GIT_TAG v0.5.0
 )
 FetchContent_MakeAvailable(BriefKAsten)
 
