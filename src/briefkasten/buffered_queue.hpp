@@ -483,7 +483,10 @@ public:
             [&](std::size_t receipt, BufferContainer buffer) {
                 reclaim_aggregation_buffer(receipt, std::move(buffer));
             },
-            before_next_message_counting_round_hook, drive, prepare_and_count);
+            before_next_message_counting_round_hook, drive, prepare_and_count,
+            // while waiting for its own sends, a rank keeps answering credit requests and receiving grants, or
+            // under the receiver budget its peers wait on it for as long; parked buffers wait for the counting round
+            [&] { flow_.poll(); });
     }
 
     /// Underlying buffer counts plus this queue's buffered payload.

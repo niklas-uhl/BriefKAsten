@@ -192,7 +192,8 @@ public:
                                  SendFinishedCallback<MessageContainer> auto&& on_finished_sending,
                                  std::invocable<> auto&& before_next_message_counting_round_hook,
                                  std::invocable<> auto&& progress_hook,
-                                 std::invocable<> auto&& additional_counts) {
+                                 std::invocable<> auto&& additional_counts,
+                                 std::invocable<> auto&& send_wait_hook) {
         num_terminate_calls_++;
         termination_state_ = TerminationState::trying_termination;
         while (true) {
@@ -211,7 +212,10 @@ public:
                 send_wait_outstanding_ += sender_.outstanding_sends();
                 poll_until_no_outstanding_sends(std::forward<decltype(on_message)>(on_message),
                                                 std::forward<decltype(on_finished_sending)>(on_finished_sending),
-                                                [&] { return termination_state_ == TerminationState::active; });
+                                                [&] {
+                                                    send_wait_hook();
+                                                    return termination_state_ == TerminationState::active;
+                                                });
                 send_wait_time_ += MPI_Wtime() - wait_start;
                 send_wait_polls_ += num_polls_ - polls_before;
             }
@@ -249,7 +253,7 @@ public:
         return terminate(
             std::forward<decltype(on_message)>(on_message), [](std::size_t) {},
             std::forward<decltype(before_next_message_counting_round_hook)>(before_next_message_counting_round_hook),
-            []() {}, []() { return internal::MessageCounter{.send = 0, .receive = 0}; });
+            []() {}, []() { return internal::MessageCounter{.send = 0, .receive = 0}; }, []() {});
     }
 
     bool terminate(MessageHandler<T, MessageContainer> auto&& on_message) {
