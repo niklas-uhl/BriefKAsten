@@ -1383,7 +1383,7 @@ private:
         // With flow control a flush never fails: without credit or a free send slot, the buffer is parked
         // and send_parked() sends it later.
         if (flow_.enabled()) {
-            bool const no_credit = !flow_.has_credit(receiver, elements);
+            bool const no_credit = !has_credit_for_new_buffer(receiver, elements);
             if (no_credit || !queue_.has_send_capacity()) {
                 if (no_credit) {
                     num_parked_for_credit_++;
@@ -1461,7 +1461,7 @@ private:
                     continue;
                 }
             }
-            if (flow_.enabled() && !flow_.has_credit(destination(it->first), size)) {
+            if (flow_.enabled() && !has_credit_for_new_buffer(destination(it->first), size)) {
                 num_idle_flush_deferred_++;
                 it = advance(std::next(it));
                 continue;
@@ -1486,6 +1486,16 @@ private:
         }
         queue_for_peer.push_back(ParkedBuffer{.buffer = std::move(buffer), .redirected = redirected});
         parked_elements_ += elements;
+    }
+
+    /// May a buffer that is not parked go to \p receiver now? Under the receiver budget only if none is parked for it:
+    /// a grant is sized for the parked buffers it was asked for, and a buffer that takes it first would leave the
+    /// rest stranded with the sender, too small for the next parked buffer, while the receiver still counts it.
+    [[nodiscard]] bool has_credit_for_new_buffer(PEID receiver, std::size_t elements) {
+        if (flow_.budget_enabled() && parked_.contains(receiver)) {
+            return false;
+        }
+        return flow_.has_credit(receiver, elements);
     }
 
     /// Receiver budget: ask for the parked buffers at the front, up to a credit window but at least one.

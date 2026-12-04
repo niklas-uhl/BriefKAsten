@@ -36,7 +36,7 @@ struct Outcome {
 
 template <typename Queue, typename Buffered>
 Outcome exchange(kamping::Communicator<> const& comm, Queue& queue, Buffered const& q, std::vector<int>& data,
-                 bool poll_while_posting) {
+                 bool poll_while_posting, std::size_t flush_every) {
     Outcome outcome;
     auto on_message = [&](auto envelope) {
         for (auto value : envelope.message) {
@@ -44,10 +44,18 @@ Outcome exchange(kamping::Communicator<> const& comm, Queue& queue, Buffered con
             outcome.received++;
         }
     };
+    std::size_t posted = 0;
     for (auto& element : data) {
         queue.post_message_blocking(element, element, on_message);
         if (poll_while_posting) {
             queue.poll_throttled(on_message);
+        }
+        // partially filled buffers sent in the middle of the stream, as the idle flush of an asynchronous
+        // application's termination attempts does, while grants for parked buffers may be unused
+        if constexpr (requires { queue.flush_all_buffers(); }) {
+            if (flush_every > 0 && ++posted % flush_every == 0) {
+                queue.flush_all_buffers();
+            }
         }
     }
     while (!queue.terminate(on_message)) {
@@ -66,7 +74,7 @@ Outcome exchange(kamping::Communicator<> const& comm, Queue& queue, Buffered con
 }
 
 Outcome run_alltoall(kamping::Communicator<> const& comm, briefkasten::Config conf,
-                     bool poll_while_posting = true, bool indirect = true) {
+                     bool poll_while_posting = true, bool indirect = true, std::size_t flush_every = 0) {
     std::vector<int> data(NUM_LOCAL_ELEMENTS);
     std::default_random_engine generator{static_cast<std::default_random_engine::result_type>(comm.rank())};
     std::uniform_int_distribution<int> distribution(0, comm.size_signed() - 1);
@@ -77,11 +85,11 @@ Outcome run_alltoall(kamping::Communicator<> const& comm, briefkasten::Config co
                     .with_splitter(briefkasten::aggregation::EnvelopeSerializationSplitter<int>{})
                     .build();
     if (!indirect) {
-        return exchange(comm, flat, flat, data, poll_while_posting);
+        return exchange(comm, flat, flat, data, poll_while_posting, flush_every);
     }
     briefkasten::IndirectionAdapter queue{std::move(flat),
                                           briefkasten::GridIndirectionScheme{comm.mpi_communicator()}};
-    return exchange(comm, queue, queue.queue(), data, poll_while_posting);
+    return exchange(comm, queue, queue.queue(), data, poll_while_posting, flush_every);
 }
 
 std::size_t global_sum(kamping::Communicator<> const& comm, std::size_t value) {
@@ -188,4 +196,76 @@ TEST(FlowControlTest, receiver_budget_is_off_under_indirection) {
 
     EXPECT_EQ(global_sum(comm, outcome.received), NUM_LOCAL_ELEMENTS * comm.size());
     EXPECT_EQ(global_sum(comm, outcome.credit_requests_sent), 0U);
+}
+
+/// Receiver budget with partially filled buffers flushed between posts. A grant that arrives while the send slots are
+/// full must still go to the parked buffers it was asked for, not to a buffer flushed meanwhile.
+TEST(FlowControlTest, receiver_budget_with_flushes_while_posting) {
+    kamping::Communicator<> comm;
+    for (std::size_t budget : {1, 8}) {
+        for (std::size_t flush_every : {7, 100}) {
+            briefkasten::Config conf;
+            conf.local_threshold_bytes = 1024;
+            conf.num_request_slots = 2;  // full send slots are what leaves a grant unused until the next poll
+            conf.receiver_credit_budget = budget;
+            auto outcome = run_alltoall(comm, conf, /*poll_while_posting=*/true, /*indirect=*/false, flush_every);
+
+            EXPECT_EQ(global_sum(comm, outcome.received), NUM_LOCAL_ELEMENTS * comm.size());
+            EXPECT_EQ(outcome.pending_at_end, 0U);
+        }
+    }
+}
+
+namespace {
+/// An asynchronous application: every message received with a hop count left is sent on to a random rank, and a rank
+/// attempts termination only when it has nothing left to send. Messages that arrive during an attempt abort it, so
+/// the next attempt's idle flush runs right after an aborted send wait.
+std::size_t run_hops(kamping::Communicator<> const& comm, briefkasten::Config conf, std::size_t num_initial,
+                     int num_hops) {
+    auto queue = briefkasten::BufferedMessageQueueBuilder<int>(comm.mpi_communicator(), conf)
+                     .with_merger(briefkasten::aggregation::EnvelopeSerializationMerger{})
+                     .with_splitter(briefkasten::aggregation::EnvelopeSerializationSplitter<int>{})
+                     .build();
+    std::default_random_engine generator{static_cast<std::default_random_engine::result_type>(comm.rank() + 17)};
+    std::uniform_int_distribution<int> destination(0, comm.size_signed() - 1);
+    std::vector<int> outbox(num_initial, num_hops);
+    std::size_t received = 0;
+    auto on_message = [&](auto envelope) {
+        for (int hops_left : envelope.message) {
+            received++;
+            if (hops_left > 0) {
+                outbox.push_back(hops_left - 1);
+            }
+        }
+    };
+    std::vector<int> sending;
+    while (true) {
+        while (!outbox.empty()) {
+            sending.clear();
+            std::swap(sending, outbox);
+            for (int hops_left : sending) {
+                queue.post_message_blocking(hops_left, destination(generator), on_message);
+            }
+        }
+        if (queue.terminate(on_message) && outbox.empty()) {
+            break;
+        }
+    }
+    return received;
+}
+}  // namespace
+
+/// Receiver budget under the asynchronous pattern, with few send slots so that grants arrive while they are full.
+TEST(FlowControlTest, receiver_budget_asynchronous_hops) {
+    kamping::Communicator<> comm;
+    constexpr std::size_t num_initial = 20'000;
+    constexpr int num_hops = 4;
+    for (std::size_t budget : {0, 1, 8}) {
+        briefkasten::Config conf;
+        conf.local_threshold_bytes = 1024;
+        conf.num_request_slots = 2;
+        conf.receiver_credit_budget = budget;
+        auto received = run_hops(comm, conf, num_initial, num_hops);
+        EXPECT_EQ(global_sum(comm, received), num_initial * (num_hops + 1) * comm.size());
+    }
 }

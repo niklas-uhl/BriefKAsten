@@ -467,7 +467,10 @@ private:
             PEID peer = request_queue_.front();
             Peer& state = peer_state(peer);
             auto const want = state.in_requested - std::min(state.in_requested, state.in_granted);
-            if (want > 0 && budget_outstanding_ > 0 && budget_outstanding_ + want > budget_elements_) {
+            // the requester's own outstanding credit does not block it: whatever of it is left is too small for its
+            // next buffer, and it only comes back with that buffer
+            auto const others = budget_outstanding_ - std::min(budget_outstanding_, in_credit(state));
+            if (want > 0 && others > 0 && budget_outstanding_ + want > budget_elements_) {
                 if (!state.request_deferred) {
                     state.request_deferred = true;
                     num_requests_deferred_++;
