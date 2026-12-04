@@ -75,8 +75,11 @@ public:
 
     auto progress_sending(SendFinishedCallback<MessageContainer> auto&& on_finished_sending) {
         constexpr bool move_back_buffer = std::invocable<decltype(on_finished_sending), std::size_t, MessageContainer>;
-        // check for finished sends and try starting new ones
-        bool any_completed = request_pool_.test_any([&](int completed_request_index) {
+        // check for finished sends and try starting new ones: all of them, not one per call, or a burst of
+        // backlogged sends drains at one per poll
+        bool any_completed = false;
+        request_pool_.test_some([&](int completed_request_index) {
+            any_completed = true;
             std::optional<ActiveSend>& completed_send = active_sends_[completed_request_index];
             KASSERT(completed_send.has_value());
             std::size_t receipt = completed_send->receipt;
