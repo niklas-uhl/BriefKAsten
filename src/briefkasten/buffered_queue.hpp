@@ -462,8 +462,10 @@ public:
         // draining forces out partially filled buffers). Buffered and parked payload is reported as
         // `pending`, so termination cannot fire while a proxy still holds data.
         auto prepare_and_count = [&] {
+            auto const drain_start = MPI_Wtime();
             flush_all_buffers_blocking(
                 on_message, [&] { return termination_state() == TerminationState::active; }, drive);
+            drain_time_ += MPI_Wtime() - drain_start;
             return internal::MessageCounter{.send = 0, .receive = 0, .pending = pending_elements()};
         };
         return queue_.terminate(
@@ -982,6 +984,16 @@ public:
         return flow_.num_window_elements();
     }
 
+    [[nodiscard]] std::pair<double, double> terminate_wait_times() const {
+        return queue_.terminate_wait_times();
+    }
+    [[nodiscard]] std::array<std::size_t, 3> terminate_wait_counts() const {
+        return queue_.terminate_wait_counts();
+    }
+    /// The time flush_all_buffers_blocking spends in the termination drain, seconds.
+    [[nodiscard]] double drain_time() const {
+        return drain_time_;
+    }
     [[nodiscard]] std::size_t num_polls() const {
         return queue_.num_polls();
     }
@@ -1729,6 +1741,7 @@ private:
     bool idle_flush_round_robin_ = true;
     std::optional<PEID> idle_resume_;  ///< destination the previous idle flush stopped at (round robin)
     bool forced_flush_ = false;                              ///< set while the termination drain flushes
+    double drain_time_ = 0.0;
     std::vector<PEID> drain_targets_;                        ///< scratch for flush_all_buffers_blocking
     bool draining_ = false;
     std::size_t num_posts_ = 0;  ///< calls to post_message_impl, checked in split_handler

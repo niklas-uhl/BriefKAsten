@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <array>
 #include <mpi.h>
 #include <algorithm>
 #include <concepts>
@@ -204,15 +205,24 @@ public:
             if (termination_state_ == TerminationState::active) {
                 return false;
             }
-            poll_until_no_outstanding_sends(std::forward<decltype(on_message)>(on_message),
-                                            std::forward<decltype(on_finished_sending)>(on_finished_sending),
-                                            [&] { return termination_state_ == TerminationState::active; });
+            {
+                auto const wait_start = MPI_Wtime();
+                auto const polls_before = num_polls_;
+                send_wait_outstanding_ += sender_.outstanding_sends();
+                poll_until_no_outstanding_sends(std::forward<decltype(on_message)>(on_message),
+                                                std::forward<decltype(on_finished_sending)>(on_finished_sending),
+                                                [&] { return termination_state_ == TerminationState::active; });
+                send_wait_time_ += MPI_Wtime() - wait_start;
+                send_wait_polls_ += num_polls_ - polls_before;
+            }
             if (termination_state_ == TerminationState::active) {
                 return false;
             }
             // additional_counts() contributes the caller's own not-yet-handed-to-MPI payload (BufferedMessageQueue's
             // aggregation buffers) to the counting round. It used to also fold a sibling queue's buffer counts in, back
             // when IndirectionAdapter ran one queue per hop; that is gone with the two-hop collapse.
+            auto const count_start = MPI_Wtime();
+            auto const count_polls_before = num_polls_;
             termination_.start_message_counting(additional_counts());
             // poll at least once, so we don't miss any messages
             // if the the message box is empty upon calling this function
@@ -225,6 +235,8 @@ public:
                     return false;
                 }
             } while (!termination_.message_counting_finished());
+            count_wait_time_ += MPI_Wtime() - count_start;
+            count_wait_polls_ += num_polls_ - count_polls_before;
             if (termination_.terminated()) {
                 termination_state_ = TerminationState::terminated;
                 return true;
@@ -411,6 +423,22 @@ private:
     std::size_t num_termination_drains_ = 0;
     std::size_t num_polls_ = 0;
     std::size_t num_unproductive_polls_ = 0;
+    // diag/sender-test-some: where terminate() spends its time
+    double send_wait_time_ = 0.0;
+    double count_wait_time_ = 0.0;
+    std::size_t send_wait_polls_ = 0;
+    std::size_t count_wait_polls_ = 0;
+    std::size_t send_wait_outstanding_ = 0;
+
+public:
+    /// [time waiting for outstanding sends, time in counting rounds] in terminate(), seconds
+    [[nodiscard]] std::pair<double, double> terminate_wait_times() const {
+        return {send_wait_time_, count_wait_time_};
+    }
+    /// [polls waiting for outstanding sends, polls in counting rounds, sends outstanding when a send wait started]
+    [[nodiscard]] std::array<std::size_t, 3> terminate_wait_counts() const {
+        return {send_wait_polls_, count_wait_polls_, send_wait_outstanding_};
+    }
 };
 
 }  // namespace briefkasten
