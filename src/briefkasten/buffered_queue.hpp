@@ -1416,11 +1416,11 @@ private:
         return {++buffer_it, true};
     }
 
-    /// The idle flush (see IdleFlush). Never blocks, never polls, and never parks: a buffer goes out only if it
-    /// can be sent right now, otherwise it stays in place and keeps filling. Parking it would gain nothing (it
-    /// waits for the same credit either way) and would let one destination accumulate several partially filled
-    /// buffers -- credits bound elements, not buffers, so the pool, and a proxy's overdraft, would grow past
-    /// what the credit window accounts for.
+    /// The idle flush (see IdleFlush). Never blocks and never polls. Without the receiver budget it never parks
+    /// either: a buffer goes out only if it can be sent right now, otherwise it stays in place and keeps filling.
+    /// Parking it would gain nothing (it waits for the same credit either way) and would let one destination
+    /// accumulate several partially filled buffers -- credits bound elements, not buffers, so the pool, and a
+    /// proxy's overdraft, would grow past what the credit window accounts for.
     void flush_idle_buffers() {
         if (idle_flush_ == IdleFlush::off || aggregation_buffers_.empty()) {
             return;
@@ -1461,13 +1461,17 @@ private:
                     continue;
                 }
             }
-            if (flow_.enabled() && !has_credit_for_new_buffer(destination(it->first), size)) {
+            // Under the receiver budget a buffer that is not parked has no credit, so waiting for credit would never
+            // end: park it, which asks for credit at the next poll. One at a time per destination, so partially
+            // filled buffers do not pile up.
+            if (flow_.enabled() && !has_credit_for_new_buffer(destination(it->first), size) &&
+                (!flow_.budget_enabled() || parked_.contains(destination(it->first)))) {
                 num_idle_flush_deferred_++;
                 it = advance(std::next(it));
                 continue;
             }
             auto [next, flushed] = flush_buffer_impl(it, /*erase=*/true);
-            KASSERT(flushed, "send capacity and credit were checked, so the flush must succeed");
+            KASSERT(flushed, "send capacity and credit were checked, or the buffer was parked");
             num_idle_flushes_++;
             num_idle_flush_elements_ += size;
             if (aggregation_buffers_.empty()) {
