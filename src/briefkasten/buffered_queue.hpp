@@ -91,6 +91,12 @@ struct Config {
     /// Aggregation buffer pool cap = buffers_per_peer * #peers + num_request_slots (only with flow control).
     /// nullopt: DEFAULT_BUFFERS_PER_PEER.
     std::optional<std::size_t> buffers_per_peer = std::nullopt;
+    /// Receiver budget, in buffers (see FlowController): 0 (default) gives every peer its credit window up front. > 0:
+    /// no window up front; a sender asks for credit for its parked buffers, and a receiver grants in arrival order
+    /// while its outstanding credit stays within the budget, which bounds what all peers together can send a rank
+    /// that is not polling. Costs a request and a grant before a destination's first buffer. Direct sending only:
+    /// IndirectionAdapter turns it off.
+    std::size_t receiver_credit_budget = 0;
     /// IdleFlush::all for flat and IndirectionAdapter alike: with round robin it was the best async setting for
     /// ruler chasing on SuperMUC-NG up to 3072 cores (kascade, 2026-11-05); for the grid IdleFlush::stale tied.
     /// IdleFlush::off gives the fullest relay packets but leaves latency-bound workloads waiting for the drain.
@@ -193,20 +199,24 @@ public:
             MPI_Comm_size(comm, &comm_size);
             enable_flow_control(effective_config_.num_credit_buffers.value_or(DEFAULT_NUM_CREDIT_BUFFERS),
                                 effective_config_.buffers_per_peer.value_or(DEFAULT_BUFFERS_PER_PEER),
-                                static_cast<std::size_t>(comm_size));
+                                static_cast<std::size_t>(comm_size), effective_config_.receiver_credit_budget);
         }
     }
 
     /// Give each of \p num_peers peers a credit window of \p num_credit_buffers buffers, and cap the buffer pool
     /// at \p buffers_per_peer per peer. \p num_credit_buffers must be the same on every rank, since the initial
     /// windows are implicit. The proxy may exceed the pool cap instead of blocking (see acquire_buffer).
-    void enable_flow_control(std::size_t num_credit_buffers, std::size_t buffers_per_peer, std::size_t num_peers) {
+    /// \p receiver_budget: Config::receiver_credit_budget, in buffers.
+    void enable_flow_control(std::size_t num_credit_buffers,
+                             std::size_t buffers_per_peer,
+                             std::size_t num_peers,
+                             std::size_t receiver_budget = 0) {
         if (num_credit_buffers == 0) {
             return;
         }
         num_peers_ = num_peers;
         auto const buffer_size = std::max<std::size_t>(queue_.reserved_receive_buffer_size(), 1);
-        flow_.configure(num_credit_buffers * buffer_size, num_peers);
+        flow_.configure(num_credit_buffers * buffer_size, num_peers, receiver_budget * buffer_size);
         // buffers wait in per-destination parking queues instead of the sender's single FIFO backlog
         if (!user_config_.send_backlog_capacity) {
             queue_.set_send_backlog_capacity(0);
@@ -969,6 +979,20 @@ public:
         return flow_.num_grants_received();
     }
 
+    /// Receiver budget (Config::receiver_credit_budget): credit requests sent, requests that waited for budget,
+    /// and the highest credit outstanding at once, in elements.
+    [[nodiscard]] std::size_t num_credit_requests_sent() const {
+        return flow_.num_requests_sent();
+    }
+
+    [[nodiscard]] std::size_t num_credit_requests_deferred() const {
+        return flow_.num_requests_deferred();
+    }
+
+    [[nodiscard]] std::size_t peak_budget_outstanding() const {
+        return flow_.peak_budget_outstanding();
+    }
+
     /// Buffers sent with less credit than their size, let through as larger than half the window (see
     /// FlowController::has_credit); counted once per send.
     [[nodiscard]] std::size_t num_oversize_passes() const {
@@ -1461,6 +1485,19 @@ private:
         parked_elements_ += elements;
     }
 
+    /// Receiver budget: ask for the parked buffers at the front, up to a credit window but at least one.
+    void request_credit(PEID receiver, auto const& parked) {
+        std::size_t elements = 0;
+        for (auto const& entry : parked) {
+            auto const size = entry.buffer.size();
+            if (elements > 0 && elements + size > flow_.num_window_elements()) {
+                break;
+            }
+            elements += size;
+        }
+        flow_.request_credit(receiver, elements);
+    }
+
     /// Send parked buffers for which there is now credit and a free send slot.
     void send_parked() {
         if (parked_peers_.empty()) {
@@ -1493,6 +1530,9 @@ private:
             if (parked.empty()) {
                 parked_.erase(it);
             } else {
+                if (flow_.budget_enabled()) {
+                    request_credit(receiver, parked);
+                }
                 parked_peers_[kept++] = receiver;
             }
         }

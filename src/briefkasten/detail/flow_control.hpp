@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -54,6 +55,15 @@ namespace briefkasten::internal {
 /// forward. To such peers it only grants if num_redirect_elements_buffered_ + sum_proxied_in_credit_ plus the grant
 /// stays within max_num_redirect_elements, i.e. it never allows more than it can forward. This is what keeps the
 /// receive handler from blocking.
+///
+/// Receiver budget (configure with budget_elements > 0, direct sending only): per-peer windows bound what one sender
+/// may have in flight to a rank, but not what all of them together may, p - 1 windows, which is what floods a rank
+/// that is not polling. With a budget there is no initial window. A sender asks for credit for the buffers it has
+/// parked (request_credit), on the grant tag, uncredited; the receiver queues the requests and grants each one in
+/// full, in arrival order, while the sum of its outstanding credit stays within the budget (a request larger than
+/// the budget is granted once nothing is outstanding). Every grant is backed by parked buffers, so it is used and
+/// comes back as soon as the sender polls; nothing waits for credit that is hoarded. Requests carry totals, like
+/// grants.
 class FlowController {
 public:
     struct Peer {
@@ -70,6 +80,14 @@ public:
         bool grant_pending = false;     ///< a newer grant is waiting for grant_request to complete
         bool grant_withheld = false;    ///< a grant is due, but the redirect limit is reached
         bool proxied_known = false;
+        // credit requests (receiver budget only)
+        std::size_t out_requested = 0;  ///< highest total this rank asked the peer for
+        std::size_t in_requested = 0;   ///< highest total the peer asked this rank for
+        MPI_Request request_request = MPI_REQUEST_NULL;
+        std::uint64_t request_value = 0;  ///< send buffer of request_request
+        bool request_pending = false;     ///< a newer request is waiting for request_request to complete
+        bool request_queued = false;      ///< in request_queue_
+        bool request_deferred = false;    ///< waited in request_queue_ for budget
     };
 
     /// Set by configure(), fixed afterwards.
@@ -96,13 +114,21 @@ public:
           receive_buffers_(std::move(other.receive_buffers_)),
           peers_(std::move(other.peers_)),
           pending_grants_(std::move(other.pending_grants_)),
+          pending_requests_(std::move(other.pending_requests_)),
+          request_queue_(std::move(other.request_queue_)),
           limits_(other.limits_),
+          budget_elements_(other.budget_elements_),
+          budget_outstanding_(other.budget_outstanding_),
+          peak_budget_outstanding_(other.peak_budget_outstanding_),
           exact_redirect_limit_(other.exact_redirect_limit_),
           sum_proxied_in_credit_(other.sum_proxied_in_credit_),
           num_redirect_elements_buffered_(other.num_redirect_elements_buffered_),
           withheld_grants_(std::move(other.withheld_grants_)),
           grants_sent_(other.grants_sent_),
           grants_received_(other.grants_received_),
+          requests_sent_(other.requests_sent_),
+          requests_received_(other.requests_received_),
+          num_requests_deferred_(other.num_requests_deferred_),
           num_oversize_passes_(other.num_oversize_passes_),
           num_grants_withheld_(other.num_grants_withheld_) {
         other.enabled_ = false;
@@ -128,14 +154,16 @@ public:
     }
 
     /// Give every peer a window of \p num_window_elements and arm the grant receives. May be called again to
-    /// change the peer count (IndirectionAdapter does), but only before the first message.
-    void configure(std::size_t num_window_elements, std::size_t num_peers) {
+    /// change the peer count (IndirectionAdapter does), but only before the first message. \p budget_elements > 0:
+    /// receiver budget (see the class comment) instead of an initial window, which then only caps one request.
+    void configure(std::size_t num_window_elements, std::size_t num_peers, std::size_t budget_elements = 0) {
         if (num_window_elements == 0) {
             return;
         }
         KASSERT(peers_.empty(), "flow control must be rationed before the first message");
         limits_.num_window_elements = num_window_elements;
         limits_.max_num_redirect_elements = num_window_elements * std::max<std::size_t>(1, num_peers);
+        budget_elements_ = budget_elements;
         if (!enabled_) {
             enabled_ = true;
             arm_receives();
@@ -148,6 +176,10 @@ public:
 
     [[nodiscard]] std::size_t num_window_elements() const {
         return limits_.num_window_elements;
+    }
+
+    [[nodiscard]] bool budget_enabled() const {
+        return enabled_ && budget_elements_ > 0;
     }
 
     /// Upper bound on num_redirect_elements_buffered_ + sum_proxied_in_credit_: the limit itself, since a grant on a
@@ -179,6 +211,9 @@ public:
         if (elements <= credit) {
             return true;
         }
+        if (budget_elements_ > 0) {
+            return false;  // grants cover whole parked buffers, so no buffer needs an overdraft
+        }
         // counted in track_send: a buffer may be checked again and again while it waits for a send slot
         return credit > 0 && elements > limits_.num_window_elements / 2;
     }
@@ -202,6 +237,14 @@ public:
         }
         Peer& state = peer_state(peer);
         auto const outstanding_before = in_credit(state);
+        if (budget_elements_ > 0) {
+            KASSERT(elements <= outstanding_before, "rank " << peer << " sent " << elements
+                                                            << " elements on a credit of " << outstanding_before);
+            state.in_received += elements;
+            budget_outstanding_ -= std::min(outstanding_before, elements);
+            serve_requests();
+            return;
+        }
         state.in_received += elements;
         if (state.proxied) {  // message from the peer may contain data that we have to forward
             // the granted credit is used up: what we forward of it is now counted as buffered (hold_redirected).
@@ -209,6 +252,18 @@ public:
             sum_proxied_in_credit_ -= outstanding_before - in_credit(state);
         }
         grant_if_due(peer, state);
+    }
+
+    /// Receiver budget: ask \p peer for credit for \p elements more than this rank has sent it. Only for buffers
+    /// that are parked and stay parked until the credit comes, so every grant is used.
+    void request_credit(PEID peer, std::size_t elements) {
+        Peer& state = peer_state(peer);
+        auto const wanted = state.out_sent + elements;
+        if (wanted <= state.out_allowed || wanted <= state.out_requested) {
+            return;
+        }
+        state.out_requested = wanted;
+        send_request(peer, state);
     }
 
     /// Redirected elements were merged into an outgoing buffer and count as buffered until sent.
@@ -243,6 +298,7 @@ public:
         }
         receive_grants();
         progress_grants();
+        progress_requests();
     }
 
     void set_proxied(PEID peer, bool proxied) {
@@ -256,6 +312,7 @@ public:
         }
         state.proxied_known = true;
         state.proxied = proxied;
+        KASSERT(!proxied || budget_elements_ == 0, "the receiver budget is for direct sending only");
         if (proxied) {
             // the implicit initial window was granted before proxied was known
             sum_proxied_in_credit_ += in_credit(state);
@@ -278,6 +335,20 @@ public:
         return grants_received_;
     }
 
+    [[nodiscard]] std::size_t num_requests_sent() const {
+        return requests_sent_;
+    }
+
+    /// Requests that could not be granted on arrival and waited for budget.
+    [[nodiscard]] std::size_t num_requests_deferred() const {
+        return num_requests_deferred_;
+    }
+
+    /// Highest total credit outstanding at once under the receiver budget, in elements.
+    [[nodiscard]] std::size_t peak_budget_outstanding() const {
+        return peak_budget_outstanding_;
+    }
+
     /// Snapshot of all counters, for BufferedMessageQueue's stall tracer.
     [[nodiscard]] std::string describe() const {
         std::ostringstream out;
@@ -287,7 +358,9 @@ public:
             << " window=" << limits_.num_window_elements << " grants_sent=" << grants_sent_
             << " grants_received=" << grants_received_ << " withheld=" << num_grants_withheld_
             << " withheld_list=" << withheld_grants_.size() << " pending_list=" << pending_grants_.size()
-            << " oversize=" << num_oversize_passes_ << "}";
+            << " oversize=" << num_oversize_passes_ << " budget=" << budget_elements_
+            << " budget_outstanding=" << budget_outstanding_ << " requests_sent=" << requests_sent_
+            << " requests_received=" << requests_received_ << " request_queue=" << request_queue_.size() << "}";
         for (auto const& entry : peers_) {
             Peer const& st = entry.second;
             out << "\n    peer " << entry.first << (st.proxied ? " PROXIED" : " DEST ") << " out_sent=" << st.out_sent
@@ -296,7 +369,8 @@ public:
                 << " in_granted=" << st.in_granted << " in_received=" << st.in_received
                 << (st.proxied_known ? "" : " PROXIED_UNKNOWN") << (st.grant_withheld ? " GRANT_WITHHELD" : "")
                 << (st.grant_pending ? " GRANT_PENDING" : "")
-                << (st.grant_request != MPI_REQUEST_NULL ? " GRANT_INFLIGHT" : "");
+                << (st.grant_request != MPI_REQUEST_NULL ? " GRANT_INFLIGHT" : "") << " out_requested=" << st.out_requested
+                << " in_requested=" << st.in_requested << (st.request_queued ? " REQUEST_QUEUED" : "");
         }
         return out.str();
     }
@@ -312,10 +386,11 @@ private:
         if (it != peers_.end()) {
             return it->second;
         }
-        // implicit initial window, identical on both ends
+        // implicit initial window, identical on both ends; none under the receiver budget
         Peer fresh;
-        fresh.out_allowed = limits_.num_window_elements;
-        fresh.in_granted = limits_.num_window_elements;
+        auto const initial = budget_elements_ > 0 ? 0 : limits_.num_window_elements;
+        fresh.out_allowed = initial;
+        fresh.in_granted = initial;
         return peers_.emplace(peer, fresh).first->second;
     }
 
@@ -385,6 +460,79 @@ private:
         grants_sent_++;
     }
 
+    /// Grant queued requests in arrival order while the budget allows. The head waits for budget rather than being
+    /// overtaken, so a large request is not starved by small ones.
+    void serve_requests() {
+        while (!request_queue_.empty()) {
+            PEID peer = request_queue_.front();
+            Peer& state = peer_state(peer);
+            auto const want = state.in_requested - std::min(state.in_requested, state.in_granted);
+            if (want > 0 && budget_outstanding_ > 0 && budget_outstanding_ + want > budget_elements_) {
+                if (!state.request_deferred) {
+                    state.request_deferred = true;
+                    num_requests_deferred_++;
+                }
+                return;
+            }
+            request_queue_.pop_front();
+            state.request_queued = false;
+            state.request_deferred = false;
+            if (want == 0) {
+                continue;
+            }
+            state.in_granted = state.in_requested;
+            budget_outstanding_ += want;
+            peak_budget_outstanding_ = std::max(peak_budget_outstanding_, budget_outstanding_);
+            send_grant(peer, state);
+        }
+    }
+
+    void on_request(PEID peer, std::size_t value) {
+        Peer& state = peer_state(peer);
+        state.in_requested = std::max(state.in_requested, value);
+        if (!state.request_queued && state.in_requested > state.in_granted) {
+            state.request_queued = true;
+            request_queue_.push_back(peer);
+        }
+    }
+
+    /// At most one request per peer is in flight; a newer one waits in pending_requests_.
+    void send_request(PEID peer, Peer& state) {
+        if (state.request_request != MPI_REQUEST_NULL) {
+            if (!state.request_pending) {
+                state.request_pending = true;
+                pending_requests_.push_back(peer);
+            }
+            return;
+        }
+        state.request_value = REQUEST_BIT | static_cast<std::uint64_t>(state.out_requested);
+        MPI_Isend(&state.request_value, 1, MPI_UINT64_T, peer, tag_, comm_, &state.request_request);
+        requests_sent_++;
+    }
+
+    void progress_requests() {
+        if (pending_requests_.empty()) {
+            return;
+        }
+        std::size_t out = 0;
+        for (std::size_t i = 0; i < pending_requests_.size(); ++i) {
+            PEID peer = pending_requests_[i];
+            Peer& state = peer_state(peer);
+            if (state.request_request != MPI_REQUEST_NULL) {
+                int done = 0;
+                MPI_Test(&state.request_request, &done, MPI_STATUS_IGNORE);
+                if (done == 0) {
+                    pending_requests_[out++] = peer;
+                    continue;
+                }
+                state.request_request = MPI_REQUEST_NULL;
+            }
+            state.request_pending = false;
+            send_request(peer, state);
+        }
+        pending_requests_.resize(out);
+    }
+
     void progress_grants() {
         if (pending_grants_.empty()) {
             return;
@@ -423,12 +571,20 @@ private:
         for (int i = 0; i < num_completed; ++i) {
             int const slot = indices_[static_cast<std::size_t>(i)];
             PEID source = statuses_[static_cast<std::size_t>(i)].MPI_SOURCE;
-            auto const value = static_cast<std::size_t>(receive_buffers_[static_cast<std::size_t>(slot)]);
+            auto const raw = receive_buffers_[static_cast<std::size_t>(slot)];
+            MPI_Start(&receive_requests_[static_cast<std::size_t>(slot)]);
+            if ((raw & REQUEST_BIT) != 0) {
+                on_request(source, static_cast<std::size_t>(raw & ~REQUEST_BIT));
+                requests_received_++;
+                continue;
+            }
             Peer& state = peer_state(source);
             // max: grants may arrive out of order
-            state.out_allowed = std::max(state.out_allowed, value);
+            state.out_allowed = std::max(state.out_allowed, static_cast<std::size_t>(raw));
             grants_received_++;
-            MPI_Start(&receive_requests_[static_cast<std::size_t>(slot)]);
+        }
+        if (!request_queue_.empty()) {
+            serve_requests();
         }
     }
 
@@ -455,20 +611,24 @@ private:
 #endif
             receive_grants();
             progress_grants();
+            progress_requests();
             std::size_t outstanding = 0;
             for (auto& entry : peers_) {
                 Peer& state = entry.second;
-                if (state.grant_request != MPI_REQUEST_NULL) {
-                    int done = 0;
-                    MPI_Test(&state.grant_request, &done, MPI_STATUS_IGNORE);
-                    if (done != 0) {
-                        state.grant_request = MPI_REQUEST_NULL;
-                    } else {
-                        outstanding++;
+                for (MPI_Request* request : {&state.grant_request, &state.request_request}) {
+                    if (*request != MPI_REQUEST_NULL) {
+                        int done = 0;
+                        MPI_Test(request, &done, MPI_STATUS_IGNORE);
+                        if (done != 0) {
+                            *request = MPI_REQUEST_NULL;
+                        } else {
+                            outstanding++;
+                        }
                     }
                 }
             }
-            std::size_t local[3] = {grants_sent_, grants_received_, outstanding};
+            std::size_t local[3] = {grants_sent_ + requests_sent_, grants_received_ + requests_received_,
+                                    outstanding};
             std::size_t global[3] = {0, 0, 0};
             MPI_Allreduce(static_cast<void*>(local), static_cast<void*>(global), 3, MPI_UINT64_T, MPI_SUM,
                           comm_);
@@ -477,6 +637,9 @@ private:
             }
         }
     }
+
+    /// marks a request on the grant tag; grants and requests are totals, far below 2^63
+    static constexpr std::uint64_t REQUEST_BIT = std::uint64_t{1} << 63;
 
     MPI_Comm comm_;
     int tag_;
@@ -487,7 +650,12 @@ private:
     std::vector<MPI_Status> statuses_;
     std::unordered_map<PEID, Peer> peers_;
     std::vector<PEID> pending_grants_;
+    std::vector<PEID> pending_requests_;
+    std::deque<PEID> request_queue_;  ///< requests waiting for budget, in arrival order
     Limits limits_;
+    std::size_t budget_elements_ = 0;  ///< receiver budget, 0: off
+    std::size_t budget_outstanding_ = 0;  ///< sum of in_granted - in_received under the receiver budget
+    std::size_t peak_budget_outstanding_ = 0;
     bool exact_redirect_limit_ = true;  ///< see exact_redirect_limit
     /// sum of in_granted - in_received over proxied peers: what they may still send us, in elements
     std::size_t sum_proxied_in_credit_ = 0;
@@ -496,6 +664,9 @@ private:
     std::vector<PEID> withheld_grants_;
     std::size_t grants_sent_ = 0;
     std::size_t grants_received_ = 0;
+    std::size_t requests_sent_ = 0;
+    std::size_t requests_received_ = 0;
+    std::size_t num_requests_deferred_ = 0;
     std::size_t num_oversize_passes_ = 0;
     std::size_t num_grants_withheld_ = 0;
 };

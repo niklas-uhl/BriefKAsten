@@ -28,24 +28,15 @@ struct Outcome {
     std::size_t overflow_capacity_waits = 0;
     std::size_t drain_capacity_waits = 0;
     std::size_t grants_sent = 0;
+    std::size_t credit_requests_sent = 0;
+    std::size_t credit_requests_deferred = 0;
     std::size_t pending_at_end = 0;
     bool flow_control = false;
 };
 
-Outcome run_alltoall(kamping::Communicator<> const& comm, briefkasten::Config conf,
-                     bool poll_while_posting = true) {
-    std::vector<int> data(NUM_LOCAL_ELEMENTS);
-    std::default_random_engine generator{static_cast<std::default_random_engine::result_type>(comm.rank())};
-    std::uniform_int_distribution<int> distribution(0, comm.size_signed() - 1);
-    std::ranges::generate(data, [&]() { return distribution(generator); });
-
-    briefkasten::IndirectionAdapter queue{
-        briefkasten::BufferedMessageQueueBuilder<int>(comm.mpi_communicator(), conf)
-            .with_merger(briefkasten::aggregation::EnvelopeSerializationMerger{})
-            .with_splitter(briefkasten::aggregation::EnvelopeSerializationSplitter<int>{})
-            .build(),
-        briefkasten::GridIndirectionScheme{comm.mpi_communicator()}};
-
+template <typename Queue, typename Buffered>
+Outcome exchange(kamping::Communicator<> const& comm, Queue& queue, Buffered const& q, std::vector<int>& data,
+                 bool poll_while_posting) {
     Outcome outcome;
     auto on_message = [&](auto envelope) {
         for (auto value : envelope.message) {
@@ -62,15 +53,35 @@ Outcome run_alltoall(kamping::Communicator<> const& comm, briefkasten::Config co
     while (!queue.terminate(on_message)) {
     }
 
-    auto const& q = queue.queue();
     outcome.parked_for_credit = q.num_parked_for_credit();
     outcome.redirect_buffer_stalls = q.num_redirect_buffer_stalls();
     outcome.overflow_capacity_waits = q.num_overflow_capacity_waits();
     outcome.drain_capacity_waits = q.num_drain_capacity_waits();
     outcome.grants_sent = q.num_grants_sent();
+    outcome.credit_requests_sent = q.num_credit_requests_sent();
+    outcome.credit_requests_deferred = q.num_credit_requests_deferred();
     outcome.pending_at_end = q.pending_elements();
     outcome.flow_control = q.flow_control_enabled();
     return outcome;
+}
+
+Outcome run_alltoall(kamping::Communicator<> const& comm, briefkasten::Config conf,
+                     bool poll_while_posting = true, bool indirect = true) {
+    std::vector<int> data(NUM_LOCAL_ELEMENTS);
+    std::default_random_engine generator{static_cast<std::default_random_engine::result_type>(comm.rank())};
+    std::uniform_int_distribution<int> distribution(0, comm.size_signed() - 1);
+    std::ranges::generate(data, [&]() { return distribution(generator); });
+
+    auto flat = briefkasten::BufferedMessageQueueBuilder<int>(comm.mpi_communicator(), conf)
+                    .with_merger(briefkasten::aggregation::EnvelopeSerializationMerger{})
+                    .with_splitter(briefkasten::aggregation::EnvelopeSerializationSplitter<int>{})
+                    .build();
+    if (!indirect) {
+        return exchange(comm, flat, flat, data, poll_while_posting);
+    }
+    briefkasten::IndirectionAdapter queue{std::move(flat),
+                                          briefkasten::GridIndirectionScheme{comm.mpi_communicator()}};
+    return exchange(comm, queue, queue.queue(), data, poll_while_posting);
 }
 
 std::size_t global_sum(kamping::Communicator<> const& comm, std::size_t value) {
@@ -139,4 +150,42 @@ TEST(FlowControlTest, parking_under_a_tiny_window_still_delivers_everything) {
     if (comm.size() >= 3) {
         EXPECT_GT(global_sum(comm, outcome.parked_for_credit), 0U);
     }
+}
+
+/// Receiver budget, flat: no window up front, every buffer waits for a request and a grant, and a budget of one
+/// buffer serves the requests one at a time. Without polling while posting, senders park until the pool is full.
+TEST(FlowControlTest, receiver_budget_delivers_everything) {
+    kamping::Communicator<> comm;
+    for (std::size_t budget : {1, 4}) {
+        for (bool poll_while_posting : {true, false}) {
+            briefkasten::Config conf;
+            conf.local_threshold_bytes = 1024;
+            conf.receiver_credit_budget = budget;
+            auto outcome = run_alltoall(comm, conf, poll_while_posting, /*indirect=*/false);
+
+            EXPECT_TRUE(outcome.flow_control);
+            EXPECT_EQ(global_sum(comm, outcome.received), NUM_LOCAL_ELEMENTS * comm.size());
+            EXPECT_EQ(outcome.pending_at_end, 0U);
+            EXPECT_EQ(outcome.overflow_capacity_waits, 0U);
+            EXPECT_EQ(outcome.drain_capacity_waits, 0U);
+            // every grant answers a request
+            EXPECT_GT(global_sum(comm, outcome.credit_requests_sent), 0U);
+            EXPECT_LE(global_sum(comm, outcome.grants_sent), global_sum(comm, outcome.credit_requests_sent));
+            // with p >= 3 several senders ask one receiver at once
+            if (comm.size() >= 3 && budget == 1 && !poll_while_posting) {
+                EXPECT_GT(global_sum(comm, outcome.credit_requests_deferred), 0U);
+            }
+        }
+    }
+}
+
+/// IndirectionAdapter turns the receiver budget off: the grid already bounds the fan-in.
+TEST(FlowControlTest, receiver_budget_is_off_under_indirection) {
+    kamping::Communicator<> comm;
+    briefkasten::Config conf;
+    conf.receiver_credit_budget = 1;
+    auto outcome = run_alltoall(comm, conf);
+
+    EXPECT_EQ(global_sum(comm, outcome.received), NUM_LOCAL_ELEMENTS * comm.size());
+    EXPECT_EQ(global_sum(comm, outcome.credit_requests_sent), 0U);
 }
