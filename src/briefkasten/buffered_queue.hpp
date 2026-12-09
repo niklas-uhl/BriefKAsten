@@ -498,6 +498,23 @@ public:
         // aggregation_buffers_. Buffers created meanwhile are left for the next drain.
         KASSERT(!draining_, "flush_all_buffers_blocking is not re-entrant");
         draining_ = true;
+        num_drains_++;
+        auto finish = [&] { draining_ = false; };
+        // Poll for the first target before taking the snapshot. Most drains stop right here (new work arrived), and
+        // the snapshot costs a walk over the whole buffer map: with p peers and few send slots that is thousands of
+        // entries per terminate() call, all thrown away. A stop here leaves the cursor where it was, which is where
+        // the snapshot would have started.
+        if (!aggregation_buffers_.empty()) {
+            poll(on_message);  // observe arrivals (may flip should_stop) and progress sends
+            progress_hook();
+            if (should_stop()) {
+                num_drain_early_stops_++;
+                num_drain_targets_ += aggregation_buffers_.size();
+                num_drain_targets_left_ += aggregation_buffers_.size();
+                finish();
+                return;
+            }
+        }
         drain_targets_.clear();
         drain_targets_.reserve(aggregation_buffers_.size());
         for (auto const& entry : aggregation_buffers_) {
@@ -512,9 +529,7 @@ public:
                                     std::ranges::lower_bound(drain_targets_, order(drain_cursor_), {}, order));
             }
         }
-        num_drains_++;
         num_drain_targets_ += drain_targets_.size();
-        auto finish = [&] { draining_ = false; };
         // new work arrived before target i was flushed: the rest waits for the next drain
         auto stop_early = [&](std::size_t i) {
             num_drain_early_stops_++;
@@ -524,11 +539,13 @@ public:
         };
         for (std::size_t i = 0; i < drain_targets_.size(); ++i) {
             PEID const target = drain_targets_[i];
-            poll(on_message);  // observe arrivals (may flip should_stop) and progress sends
-            progress_hook();
-            if (should_stop()) {
-                stop_early(i);
-                return;
+            if (i > 0) {  // the first target's poll ran before the snapshot
+                poll(on_message);  // observe arrivals (may flip should_stop) and progress sends
+                progress_hook();
+                if (should_stop()) {
+                    stop_early(i);
+                    return;
+                }
             }
             // with flow control a flush never fails (it parks), so there is nothing to wait for
             while (!flow_.enabled() && !queue_.has_send_capacity()) {
@@ -905,8 +922,9 @@ public:
         return num_reserve_waits_;
     }
 
-    /// Termination drains, drains that stopped early because new work arrived, buffers snapshotted by all drains,
-    /// and buffers an early stop left unflushed (see Config::drain_order).
+    /// Termination drains, drains that stopped early because new work arrived, buffers in the map at the start of
+    /// each drain (summed), and buffers an early stop left unflushed (see Config::drain_order). A drain that stops
+    /// at its first poll takes no snapshot but still counts its buffers as targets left.
     [[nodiscard]] std::size_t num_drains() const {
         return num_drains_;
     }
