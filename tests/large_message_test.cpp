@@ -17,8 +17,9 @@ namespace {
 constexpr std::size_t THRESHOLD_BYTES = 1024;
 constexpr std::size_t BUFFER_ELEMENTS = THRESHOLD_BYTES / sizeof(int);
 constexpr std::size_t FITS_EXACTLY = BUFFER_ELEMENTS - 2;
-// With flow control the credit window is DEFAULT_NUM_CREDIT_BUFFERS (8) buffers = 2048 elements: 5 and 7 buffers lie
-// between half the window and the window, 100 buffers beyond it.
+// The tests use a credit window of 8 buffers = 2048 elements (WINDOW_BUFFERS): 5 and 7 buffers lie between half the
+// window and the window, 100 buffers beyond it.
+constexpr std::size_t WINDOW_BUFFERS = 8;
 const std::vector<std::size_t> MESSAGE_SIZES = {1, 100, FITS_EXACTLY, FITS_EXACTLY + 1, 2 * BUFFER_ELEMENTS,
                                                 5 * BUFFER_ELEMENTS, 7 * BUFFER_ELEMENTS, 100 * BUFFER_ELEMENTS};
 
@@ -101,6 +102,7 @@ briefkasten::Config small_buffers() {
     briefkasten::Config conf;
     conf.local_threshold_bytes = THRESHOLD_BYTES;
     conf.allow_large_messages = true;
+    conf.num_credit_buffers = WINDOW_BUFFERS;
     return conf;
 }
 

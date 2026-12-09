@@ -54,10 +54,15 @@
 
 namespace briefkasten {
 
-static constexpr std::size_t DEFAULT_NUM_REQUEST_SLOTS = 8;
+/// MPI request slots: sends in flight and posted receives per rank. 16: flat async on SuperMUC-NG (p=6144) ran up to
+/// 1.3x faster than with 8 (kascade list ranking, KaCCv2 rgg2d permuted), grid was neutral.
+static constexpr std::size_t DEFAULT_NUM_REQUEST_SLOTS = 16;
 static constexpr std::size_t DEFAULT_BUFFER_THRESHOLD = 32ULL * 1024;
-/// Credit window per peer, in buffers. 8 is the smallest value that did not cost performance.
-static constexpr std::size_t DEFAULT_NUM_CREDIT_BUFFERS = 8;
+/// Credit window per peer, in buffers. With buffer credits (the default CreditUnit), a receiver grants once per half
+/// window received, so grants scale with the message count. 16 halves them against 8 and recovers what buffer
+/// credits cost at 8 (flat async, p=6144: +6% at 8, +3% at 16, no further gain at 32). 8 is the smallest value that
+/// did not cost performance under element credits.
+static constexpr std::size_t DEFAULT_NUM_CREDIT_BUFFERS = 16;
 /// Aggregation buffers per peer (one filling, one parked). The pool is shared, not reserved per peer.
 static constexpr std::size_t DEFAULT_BUFFERS_PER_PEER = 2;
 
@@ -132,8 +137,9 @@ struct Config {
     /// (SuperMUC-NG, p=6144: 10x the messages at 8 instead of 79 elements each in grid, about 2x slower in flat). With
     /// element credits, the receiver's unexpected messages are then unbounded and PSM2 ran out of receive descriptors.
     bool complete_all_sends = false;
-    /// See CreditUnit. Must be the same on every rank, like num_credit_buffers.
-    CreditUnit credit_unit = CreditUnit::elements;
+    /// See CreditUnit. Must be the same on every rank, like num_credit_buffers. buffers bounds the unexpected messages
+    /// at a receiver by num_credit_buffers per peer; elements (up to v0.5.0) only bounds their payload.
+    CreditUnit credit_unit = CreditUnit::buffers;
 };
 
 /// Apply double-buffering defaults to \p config for a queue with at most \p fan_out distinct
