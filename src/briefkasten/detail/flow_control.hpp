@@ -40,19 +40,19 @@ namespace briefkasten::internal {
 ///
 /// Directions are always seen from this rank: in/inbound = peer -> this rank, out/outbound = this rank -> peer.
 ///
-/// Per peer, all counts are totals in credit units:
-///   - sender:   may send a buffer costing c units iff c <= out_allowed - out_sent.
-///   - receiver: keeps in_granted - in_received <= window and sends a grant carrying in_granted
+/// Per peer, all counts are totals in credits:
+///   - sender:   may send a buffer costing c credits iff c <= out_allowed - out_sent.
+///   - receiver: keeps in_granted - in_received <= window_credits and sends a grant carrying in_granted
 ///               whenever at least half a window has freed up.
 ///
-/// The unit is an element (CreditUnit::elements, the default) or a buffer (CreditUnit::buffers). In elements, a buffer
-/// of n elements costs n, and the window of W buffers is W * B elements, B the buffer capacity. That bounds the payload
+/// One credit is an element (CreditUnit::elements, the default) or a buffer (CreditUnit::buffers). In elements, a
+/// buffer of n elements costs n credits, and the window of W buffers is W * B credits, B the buffer capacity. That bounds the payload
 /// in flight per peer, but not the number of messages: partially filled buffers (idle flush, termination drain) make
-/// more than W of them. In buffers, a buffer of n elements costs max(1, ceil(n / B)), and the window is W. Since no
+/// more than W of them. In buffers, a buffer of n elements costs max(1, ceil(n / B)) credits, and the window is W. Since no
 /// buffer costs less than its share of B, this bounds both: at most W messages and W * B elements in flight per peer,
 /// so a receiver never holds more than (peers * W) unexpected messages (MPI matching, e.g. PSM2's receive
-/// descriptors). Everything that bounds a proxy's memory stays in elements: an outstanding credit unit stands for at
-/// most unit_elements elements.
+/// descriptors). Everything that bounds a proxy's memory stays in elements: an outstanding credit stands for at most
+/// elements_per_credit elements (1 or B).
 ///
 /// Grants carry totals, so a stale or reordered grant is harmless (the sender takes the max), and a grant
 /// due while another is in flight is merged into the next one. The initial window is implicit: every rank
@@ -62,8 +62,8 @@ namespace briefkasten::internal {
 /// Redirection: buffers from a proxied peer (one this rank is the proxy for) may contain messages this rank has to
 /// forward. To such peers it only grants if num_redirect_elements_buffered_ + sum_proxied_in_credit_ plus the grant
 /// stays within max_num_redirect_elements, i.e. it never allows more than it can forward. This is what keeps the
-/// receive handler from blocking. sum_proxied_in_credit_ is in elements in both units: outstanding credit times
-/// unit_elements, an upper bound on what the proxied peers may still send.
+/// receive handler from blocking. sum_proxied_in_credit_ is in elements for both credit units: outstanding credits times
+/// elements_per_credit, an upper bound on what the proxied peers may still send.
 class FlowController {
 public:
     struct Peer {
@@ -84,9 +84,9 @@ public:
 
     /// Set by configure(), fixed afterwards.
     struct Limits {
-        std::size_t num_window = 0;                 ///< credit per peer, in units
-        std::size_t unit_elements = 1;              ///< elements one unit of credit stands for, at most
-        std::size_t max_num_redirect_elements = 0;  ///< num_window * unit_elements * num_peers
+        std::size_t window_credits = 0;             ///< credit window per peer, in credits
+        std::size_t elements_per_credit = 1;        ///< elements one credit stands for, at most (1 or B)
+        std::size_t max_num_redirect_elements = 0;  ///< window_credits * elements_per_credit * num_peers
     };
 
     // NOLINTBEGIN(*-easily-swappable-parameters)
@@ -148,8 +148,8 @@ public:
         }
         KASSERT(peers_.empty(), "flow control must be rationed before the first message");
         buffer_size = std::max<std::size_t>(buffer_size, 1);
-        limits_.num_window = count_buffers ? num_buffers : num_buffers * buffer_size;
-        limits_.unit_elements = count_buffers ? buffer_size : 1;
+        limits_.window_credits = count_buffers ? num_buffers : num_buffers * buffer_size;
+        limits_.elements_per_credit = count_buffers ? buffer_size : 1;
         limits_.max_num_redirect_elements = num_window_elements() * std::max<std::size_t>(1, num_peers);
         if (!enabled_) {
             enabled_ = true;
@@ -163,20 +163,21 @@ public:
 
     /// The window in elements: the payload one peer may have in flight towards this rank.
     [[nodiscard]] std::size_t num_window_elements() const {
-        return limits_.num_window * limits_.unit_elements;
+        return limits_.window_credits * limits_.elements_per_credit;
     }
 
-    /// The window in credit units (elements or buffers, see configure).
-    [[nodiscard]] std::size_t num_window() const {
-        return limits_.num_window;
+    /// The window in credits: one credit is an element or a buffer (see configure).
+    [[nodiscard]] std::size_t window_credits() const {
+        return limits_.window_credits;
     }
 
-    /// Credit a buffer of \p elements elements costs: \p elements, or in buffers max(1, ceil(elements / B)).
-    [[nodiscard]] std::size_t cost(std::size_t elements) const {
-        if (limits_.unit_elements == 1) {
+    /// Credits a buffer of \p elements elements costs: \p elements, or in buffers max(1, ceil(elements / B)).
+    [[nodiscard]] std::size_t credits_for(std::size_t elements) const {
+        if (limits_.elements_per_credit == 1) {
             return elements;
         }
-        return std::max<std::size_t>(1, (elements + limits_.unit_elements - 1) / limits_.unit_elements);
+        return std::max<std::size_t>(1,
+                                     (elements + limits_.elements_per_credit - 1) / limits_.elements_per_credit);
     }
 
     /// Upper bound on num_redirect_elements_buffered_ + sum_proxied_in_credit_: the limit itself, since a grant on a
@@ -205,12 +206,12 @@ public:
         }
         Peer& state = peer_state(peer);
         auto const credit = out_credit(state);
-        auto const units = cost(elements);
-        if (units <= credit) {
+        auto const needed = credits_for(elements);
+        if (needed <= credit) {
             return true;
         }
         // counted in track_send: a buffer may be checked again and again while it waits for a send slot
-        return credit > 0 && units > limits_.num_window / 2;
+        return credit > 0 && needed > limits_.window_credits / 2;
     }
 
     void track_send(PEID peer, std::size_t elements) {
@@ -219,11 +220,11 @@ public:
         }
         Peer& state = peer_state(peer);
         auto const credit = out_credit(state);
-        auto const units = cost(elements);
-        if (units > credit) {  // let through by has_credit as an oversize buffer
+        auto const needed = credits_for(elements);
+        if (needed > credit) {  // let through by has_credit as an oversize buffer
             num_oversize_passes_++;
         }
-        state.out_sent += units;
+        state.out_sent += needed;
     }
 
     /// A buffer of \p elements elements from \p peer has been handled; grant more if due.
@@ -233,11 +234,11 @@ public:
         }
         Peer& state = peer_state(peer);
         auto const outstanding_before = in_credit(state);
-        state.in_received += cost(elements);
+        state.in_received += credits_for(elements);
         if (state.proxied) {  // message from the peer may contain data that we have to forward
             // the granted credit is used up: what we forward of it is now counted as buffered (hold_redirected).
             // Only the credit this peer had outstanding: an oversize pass (has_credit) receives more than that.
-            sum_proxied_in_credit_ -= (outstanding_before - in_credit(state)) * limits_.unit_elements;
+            sum_proxied_in_credit_ -= (outstanding_before - in_credit(state)) * limits_.elements_per_credit;
         }
         grant_if_due(peer, state);
     }
@@ -289,7 +290,7 @@ public:
         state.proxied = proxied;
         if (proxied) {
             // the implicit initial window was granted before proxied was known
-            sum_proxied_in_credit_ += in_credit(state) * limits_.unit_elements;
+            sum_proxied_in_credit_ += in_credit(state) * limits_.elements_per_credit;
         }
     }
 
@@ -315,7 +316,7 @@ public:
         out << "fc{enabled=" << enabled_ << " max_redirect=" << limits_.max_num_redirect_elements
             << " redirect_buffered=" << num_redirect_elements_buffered_
             << " sum_proxied_in_credit=" << sum_proxied_in_credit_ << " high_water=" << redirect_high_water()
-            << " window=" << limits_.num_window << " unit_elements=" << limits_.unit_elements
+            << " window=" << limits_.window_credits << " elements_per_credit=" << limits_.elements_per_credit
             << " grants_sent=" << grants_sent_
             << " grants_received=" << grants_received_ << " withheld=" << num_grants_withheld_
             << " withheld_list=" << withheld_grants_.size() << " pending_list=" << pending_grants_.size()
@@ -346,8 +347,8 @@ private:
         }
         // implicit initial window, identical on both ends
         Peer fresh;
-        fresh.out_allowed = limits_.num_window;
-        fresh.in_granted = limits_.num_window;
+        fresh.out_allowed = limits_.window_credits;
+        fresh.in_granted = limits_.window_credits;
         return peers_.emplace(peer, fresh).first->second;
     }
 
@@ -365,17 +366,18 @@ private:
     /// Grant once at least half the window has freed up. On a proxied link, withhold the grant unless all
     /// of it fits the redirect limit; release_redirected() retries it.
     void grant_if_due(PEID peer, Peer& state) {
-        auto const new_in_granted = state.in_received + limits_.num_window;
+        auto const new_in_granted = state.in_received + limits_.window_credits;
         if (new_in_granted <= state.in_granted) {
             return;
         }
         auto const freed = new_in_granted - state.in_granted;
-        if (freed * 2 < limits_.num_window) {
+        if (freed * 2 < limits_.window_credits) {
             return;
         }
         // the new outstanding credit is the whole window: after an oversize pass in_received exceeds the old
         // grant, and that excess was never credit. In elements, for the redirect limit.
-        auto const added = (new_in_granted - std::max(state.in_granted, state.in_received)) * limits_.unit_elements;
+        auto const added =
+            (new_in_granted - std::max(state.in_granted, state.in_received)) * limits_.elements_per_credit;
         // a due grant on a proxied link is withheld unless all of it fits the redirect limit (or, without the exact
         // limit, unless the limit is not reached yet)
         auto const held = num_redirect_elements_buffered_ + sum_proxied_in_credit_;
@@ -521,7 +523,8 @@ private:
     std::vector<PEID> pending_grants_;
     Limits limits_;
     bool exact_redirect_limit_ = true;  ///< see exact_redirect_limit
-    /// sum of (in_granted - in_received) * unit_elements over proxied peers: what they may still send us, in elements
+    /// sum of (in_granted - in_received) * elements_per_credit over proxied peers: what they may still send us, in
+    /// elements
     std::size_t sum_proxied_in_credit_ = 0;
     /// received from proxied peers, merged for forwarding, not yet sent
     std::size_t num_redirect_elements_buffered_ = 0;

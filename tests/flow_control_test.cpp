@@ -199,19 +199,19 @@ TEST(FlowControlTest, buffer_credits_bound_the_message_count) {
     {
         briefkasten::internal::FlowController flow(comm.mpi_communicator(), TAG, 1);
         flow.configure(BUFFERS, CAPACITY, comm.size(), /*count_buffers=*/false);
-        EXPECT_EQ(flow.num_window(), BUFFERS * CAPACITY);
+        EXPECT_EQ(flow.window_credits(), BUFFERS * CAPACITY);
         EXPECT_EQ(flow.num_window_elements(), BUFFERS * CAPACITY);
         EXPECT_EQ(sendable(flow, 1), BUFFERS * CAPACITY);
     }
     {
         briefkasten::internal::FlowController flow(comm.mpi_communicator(), TAG, 1);
         flow.configure(BUFFERS, CAPACITY, comm.size(), /*count_buffers=*/true);
-        EXPECT_EQ(flow.num_window(), BUFFERS);
+        EXPECT_EQ(flow.window_credits(), BUFFERS);
         EXPECT_EQ(flow.num_window_elements(), BUFFERS * CAPACITY);
-        EXPECT_EQ(flow.cost(0), 1U);
-        EXPECT_EQ(flow.cost(1), 1U);
-        EXPECT_EQ(flow.cost(CAPACITY), 1U);
-        EXPECT_EQ(flow.cost(CAPACITY + 1), 2U);
+        EXPECT_EQ(flow.credits_for(0), 1U);
+        EXPECT_EQ(flow.credits_for(1), 1U);
+        EXPECT_EQ(flow.credits_for(CAPACITY), 1U);
+        EXPECT_EQ(flow.credits_for(CAPACITY + 1), 2U);
         EXPECT_EQ(sendable(flow, 1), BUFFERS);
     }
     {
