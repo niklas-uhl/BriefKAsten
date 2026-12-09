@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "briefkasten/aggregators.hpp"
+#include "briefkasten/detail/flow_control.hpp"
 #include "briefkasten/grid_indirection.hpp"
 #include "briefkasten/indirection.hpp"
 #include "briefkasten/queue_builder.hpp"
@@ -138,5 +139,84 @@ TEST(FlowControlTest, parking_under_a_tiny_window_still_delivers_everything) {
     // redirect hop and the round trip is long enough that buffers really are parked.
     if (comm.size() >= 3) {
         EXPECT_GT(global_sum(comm, outcome.parked_for_credit), 0U);
+    }
+}
+
+/// The same as indirect_alltoall_delivers_everything with credit counted in buffers: the proxy's reserve converts
+/// outstanding buffer credit to elements, and must still never block.
+TEST(FlowControlTest, indirect_alltoall_delivers_everything_with_buffer_credits) {
+    kamping::Communicator<> comm;
+    briefkasten::Config conf;
+    conf.credit_unit = briefkasten::CreditUnit::buffers;
+    auto outcome = run_alltoall(comm, conf);
+
+    EXPECT_TRUE(outcome.flow_control);
+    EXPECT_EQ(global_sum(comm, outcome.received), NUM_LOCAL_ELEMENTS * comm.size());
+    EXPECT_EQ(outcome.pending_at_end, 0U);
+    EXPECT_EQ(outcome.overflow_capacity_waits, 0U);
+    EXPECT_EQ(outcome.drain_capacity_waits, 0U);
+    EXPECT_EQ(outcome.redirect_buffer_stalls, 0U);
+}
+
+/// parking_under_a_tiny_window_still_delivers_everything with credit counted in buffers.
+TEST(FlowControlTest, parking_under_a_tiny_window_with_buffer_credits) {
+    kamping::Communicator<> comm;
+    briefkasten::Config conf;
+    conf.local_threshold_bytes = 1024;
+    conf.num_credit_buffers = 2;
+    conf.credit_unit = briefkasten::CreditUnit::buffers;
+    auto outcome = run_alltoall(comm, conf, /*poll_while_posting=*/false);
+
+    EXPECT_TRUE(outcome.flow_control);
+    EXPECT_EQ(global_sum(comm, outcome.received), NUM_LOCAL_ELEMENTS * comm.size());
+    EXPECT_EQ(outcome.pending_at_end, 0U);
+    EXPECT_EQ(outcome.redirect_buffer_stalls, 0U);
+    EXPECT_EQ(outcome.overflow_capacity_waits, 0U);
+    if (comm.size() > 1) {
+        EXPECT_GT(global_sum(comm, outcome.grants_sent), 0U);
+    }
+    if (comm.size() >= 3) {
+        EXPECT_GT(global_sum(comm, outcome.parked_for_credit), 0U);
+    }
+}
+
+/// What the unit changes: in elements a window of 2 buffers of 100 elements lets 200 one-element buffers through, in
+/// buffers only 2. Both bound the payload by the same 200 elements, and a full buffer costs one buffer either way.
+TEST(FlowControlTest, buffer_credits_bound_the_message_count) {
+    kamping::Communicator<> comm;
+    constexpr int TAG = 4711;
+    constexpr std::size_t BUFFERS = 2;
+    constexpr std::size_t CAPACITY = 100;
+    briefkasten::PEID const peer = (comm.rank_signed() + 1) % comm.size_signed();
+    auto sendable = [&](briefkasten::internal::FlowController& flow, std::size_t elements) {
+        std::size_t sent = 0;
+        while (sent < 1000 && flow.has_credit(peer, elements)) {
+            flow.track_send(peer, elements);
+            ++sent;
+        }
+        return sent;
+    };
+    {
+        briefkasten::internal::FlowController flow(comm.mpi_communicator(), TAG, 1);
+        flow.configure(BUFFERS, CAPACITY, comm.size(), /*count_buffers=*/false);
+        EXPECT_EQ(flow.num_window(), BUFFERS * CAPACITY);
+        EXPECT_EQ(flow.num_window_elements(), BUFFERS * CAPACITY);
+        EXPECT_EQ(sendable(flow, 1), BUFFERS * CAPACITY);
+    }
+    {
+        briefkasten::internal::FlowController flow(comm.mpi_communicator(), TAG, 1);
+        flow.configure(BUFFERS, CAPACITY, comm.size(), /*count_buffers=*/true);
+        EXPECT_EQ(flow.num_window(), BUFFERS);
+        EXPECT_EQ(flow.num_window_elements(), BUFFERS * CAPACITY);
+        EXPECT_EQ(flow.cost(0), 1U);
+        EXPECT_EQ(flow.cost(1), 1U);
+        EXPECT_EQ(flow.cost(CAPACITY), 1U);
+        EXPECT_EQ(flow.cost(CAPACITY + 1), 2U);
+        EXPECT_EQ(sendable(flow, 1), BUFFERS);
+    }
+    {
+        briefkasten::internal::FlowController flow(comm.mpi_communicator(), TAG, 1);
+        flow.configure(BUFFERS, CAPACITY, comm.size(), /*count_buffers=*/true);
+        EXPECT_EQ(sendable(flow, CAPACITY), BUFFERS);  // full buffers: the same as in elements
     }
 }

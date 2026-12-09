@@ -14,7 +14,8 @@
 constexpr std::size_t INITIAL_TASKS = 1000;
 
 // NOLINTBEGIN(*-magic-numbers)
-void run_workloop(bool complete_all_sends) {
+void run_workloop(bool complete_all_sends,
+                  briefkasten::CreditUnit credit_unit = briefkasten::CreditUnit::elements) {
     // each rank generates a fixed number of tasks, consisting of integer ranges:
     // the first value is the time-to-live, the second value is the number of hops, followed by the list of ranks this
     // task has been forwarded to. For each task, each rank draws a random branching factor r between 1 and 4, appends
@@ -34,6 +35,7 @@ void run_workloop(bool complete_all_sends) {
     }
     briefkasten::Config conf;
     conf.complete_all_sends = complete_all_sends;
+    conf.credit_unit = credit_unit;
     // conf.max_num_aggregation_buffers = std::numeric_limits<std::size_t>::max();
     auto queue = briefkasten::BufferedMessageQueueBuilder<int>(conf)
                      .with_merger(briefkasten::aggregation::SentinelMerger<int>(-1))
@@ -67,7 +69,8 @@ void run_workloop(bool complete_all_sends) {
     comm.barrier();
 }
 
-void run_workloop_indirect(bool complete_all_sends) {
+void run_workloop_indirect(bool complete_all_sends,
+                           briefkasten::CreditUnit credit_unit = briefkasten::CreditUnit::elements) {
     // each rank generates a fixed number of tasks, consisting of integer ranges:
     // the first value is the time-to-live, the second value is the number of hops, followed by the list of ranks this
     // task has been forwarded to. For each task, each rank draws a random branching factor r between 1 and 4, appends
@@ -88,6 +91,7 @@ void run_workloop_indirect(bool complete_all_sends) {
 
     briefkasten::Config conf;
     conf.complete_all_sends = complete_all_sends;
+    conf.credit_unit = credit_unit;
     // bounded aggregation buffers (default): the two-queue indirection must work without the unbounded workaround.
     briefkasten::IndirectionAdapter queue{
         briefkasten::BufferedMessageQueueBuilder<int>(conf)
@@ -136,5 +140,20 @@ TEST(BufferedQueueTest, workloop_indirect) {
 
 TEST(BufferedQueueTest, workloop_indirect_complete_all_sends) {
     run_workloop_indirect(true);
+}
+TEST(BufferedQueueTest, workloop_buffer_credits) {
+    run_workloop(false, briefkasten::CreditUnit::buffers);
+}
+
+TEST(BufferedQueueTest, workloop_buffer_credits_complete_all_sends) {
+    run_workloop(true, briefkasten::CreditUnit::buffers);
+}
+
+TEST(BufferedQueueTest, workloop_indirect_buffer_credits) {
+    run_workloop_indirect(false, briefkasten::CreditUnit::buffers);
+}
+
+TEST(BufferedQueueTest, workloop_indirect_buffer_credits_complete_all_sends) {
+    run_workloop_indirect(true, briefkasten::CreditUnit::buffers);
 }
 // NOLINTEND(*-magic-numbers)
