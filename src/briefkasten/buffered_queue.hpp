@@ -72,6 +72,14 @@ enum class FlushStrategy : std::uint8_t { local, global, random, largest };
 /// finds little left and the order made no measurable difference (KaCCv2, 768 cores).
 enum class DrainOrder : std::uint8_t { map, rank, rotating };
 
+/// What one unit of flow-control credit is (Config::credit_unit).
+///   - elements: a buffer of n elements costs n. Bounds the payload in flight per peer, not the message count:
+///     partially filled buffers make more messages than the window has buffers.
+///   - buffers: a buffer costs max(1, ceil(n / buffer capacity)). Bounds both the payload and the message count
+///     (num_credit_buffers messages in flight per peer), so a receiver holds at most peers * num_credit_buffers
+///     unexpected messages however small the buffers are.
+enum class CreditUnit : std::uint8_t { elements, buffers };
+
 enum class IdleFlush : std::uint8_t {
     off,    ///< leave partially filled buffers to the threshold and the termination drain (best packet fill)
     all,    ///< every non-empty buffer, as in v0.2.1 (lowest latency, smallest packets)
@@ -124,6 +132,8 @@ struct Config {
     /// (SuperMUC-NG, p=6144: 10x the messages at 8 instead of 79 elements each in grid, about 2x slower in flat). With
     /// element credits, the receiver's unexpected messages are then unbounded and PSM2 ran out of receive descriptors.
     bool complete_all_sends = false;
+    /// See CreditUnit. Must be the same on every rank, like num_credit_buffers.
+    CreditUnit credit_unit = CreditUnit::elements;
 };
 
 /// Apply double-buffering defaults to \p config for a queue with at most \p fan_out distinct
@@ -215,7 +225,8 @@ public:
         }
         num_peers_ = num_peers;
         auto const buffer_size = std::max<std::size_t>(queue_.reserved_receive_buffer_size(), 1);
-        flow_.configure(num_credit_buffers * buffer_size, num_peers);
+        flow_.configure(num_credit_buffers, buffer_size, num_peers,
+                        effective_config_.credit_unit == CreditUnit::buffers);
         // buffers wait in per-destination parking queues instead of the sender's single FIFO backlog
         if (!user_config_.send_backlog_capacity) {
             queue_.set_send_backlog_capacity(0);
@@ -1004,9 +1015,14 @@ public:
         return flow_.enabled();
     }
 
-    /// Credit window per peer, in elements.
+    /// Credit window per peer, in elements (in buffers: num_credit_buffers times the buffer capacity).
     [[nodiscard]] std::size_t flow_control_num_window_elements() const {
         return flow_.num_window_elements();
+    }
+
+    /// Credit window per peer, in credits: elements or buffers (Config::credit_unit).
+    [[nodiscard]] std::size_t flow_control_window_credits() const {
+        return flow_.window_credits();
     }
 
     [[nodiscard]] std::size_t num_polls() const {
