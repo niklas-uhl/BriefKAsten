@@ -79,7 +79,8 @@ std::size_t global_sum(kamping::Communicator<> const& comm, std::size_t value) {
 }
 }  // namespace
 
-/// Flow control is on by default under indirection, and the proxy must never block.
+/// Flow control is on by default under indirection (buffer credits), and the proxy must never block. The proxy's
+/// reserve converts outstanding buffer credit to elements.
 TEST(FlowControlTest, indirect_alltoall_delivers_everything) {
     kamping::Communicator<> comm;
     auto outcome = run_alltoall(comm, briefkasten::Config{});
@@ -142,12 +143,11 @@ TEST(FlowControlTest, parking_under_a_tiny_window_still_delivers_everything) {
     }
 }
 
-/// The same as indirect_alltoall_delivers_everything with credit counted in buffers: the proxy's reserve converts
-/// outstanding buffer credit to elements, and must still never block.
-TEST(FlowControlTest, indirect_alltoall_delivers_everything_with_buffer_credits) {
+/// The same as indirect_alltoall_delivers_everything with credit counted in elements (the default up to v0.5.0).
+TEST(FlowControlTest, indirect_alltoall_delivers_everything_with_element_credits) {
     kamping::Communicator<> comm;
     briefkasten::Config conf;
-    conf.credit_unit = briefkasten::CreditUnit::buffers;
+    conf.credit_unit = briefkasten::CreditUnit::elements;
     auto outcome = run_alltoall(comm, conf);
 
     EXPECT_TRUE(outcome.flow_control);
@@ -158,13 +158,13 @@ TEST(FlowControlTest, indirect_alltoall_delivers_everything_with_buffer_credits)
     EXPECT_EQ(outcome.redirect_buffer_stalls, 0U);
 }
 
-/// parking_under_a_tiny_window_still_delivers_everything with credit counted in buffers.
-TEST(FlowControlTest, parking_under_a_tiny_window_with_buffer_credits) {
+/// parking_under_a_tiny_window_still_delivers_everything with credit counted in elements.
+TEST(FlowControlTest, parking_under_a_tiny_window_with_element_credits) {
     kamping::Communicator<> comm;
     briefkasten::Config conf;
     conf.local_threshold_bytes = 1024;
     conf.num_credit_buffers = 2;
-    conf.credit_unit = briefkasten::CreditUnit::buffers;
+    conf.credit_unit = briefkasten::CreditUnit::elements;
     auto outcome = run_alltoall(comm, conf, /*poll_while_posting=*/false);
 
     EXPECT_TRUE(outcome.flow_control);
