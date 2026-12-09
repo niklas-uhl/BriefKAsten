@@ -116,6 +116,14 @@ struct Config {
     bool exact_redirect_limit = true;
     /// See DrainOrder.
     DrainOrder drain_order = DrainOrder::map;
+    /// Complete every finished send per poll (MPI_Testsome). false: one per poll (MPI_Testany), so a burst of
+    /// buffers waiting for a slot drains at one per poll.
+    ///
+    /// Experiments only, harmful with small messages. One completion per poll paces the sender: buffers wait for a
+    /// slot and keep filling. With every completion per poll, the idle flush ships near-empty buffers instead
+    /// (SuperMUC-NG, p=6144: 10x the messages at 8 instead of 79 elements each in grid, about 2x slower in flat). With
+    /// element credits, the receiver's unexpected messages are then unbounded and PSM2 ran out of receive descriptors.
+    bool complete_all_sends = false;
 };
 
 /// Apply double-buffering defaults to \p config for a queue with at most \p fan_out distinct
@@ -180,6 +188,7 @@ public:
         drain_order_ = effective_config_.drain_order;
         flow_.exact_redirect_limit(effective_config_.exact_redirect_limit);
         queue_.allow_large_messages(effective_config_.allow_large_messages);
+        queue_.complete_all_sends(effective_config_.complete_all_sends);
         reserve_aggregation_buffers(effective_config_.num_request_slots);
 #ifdef BRIEFKASTEN_STALL_TRACE
         if (char const* trace = std::getenv("BRIEFKASTEN_STALL_TRACE_SECONDS")) {
