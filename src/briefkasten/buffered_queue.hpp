@@ -1020,9 +1020,9 @@ public:
         return flow_.num_window_elements();
     }
 
-    /// Credit window per peer, in credit units (Config::credit_unit).
-    [[nodiscard]] std::size_t flow_control_num_window() const {
-        return flow_.num_window();
+    /// Credit window per peer, in credits: elements or buffers (Config::credit_unit).
+    [[nodiscard]] std::size_t flow_control_window_credits() const {
+        return flow_.window_credits();
     }
 
     [[nodiscard]] std::size_t num_polls() const {
