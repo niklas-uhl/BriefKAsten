@@ -14,7 +14,7 @@
 constexpr std::size_t INITIAL_TASKS = 1000;
 
 // NOLINTBEGIN(*-magic-numbers)
-TEST(BufferedQueueTest, workloop) {
+void run_workloop(bool complete_all_sends) {
     // each rank generates a fixed number of tasks, consisting of integer ranges:
     // the first value is the time-to-live, the second value is the number of hops, followed by the list of ranks this
     // task has been forwarded to. For each task, each rank draws a random branching factor r between 1 and 4, appends
@@ -33,6 +33,7 @@ TEST(BufferedQueueTest, workloop) {
         tasks.push_back(std::move(task));
     }
     briefkasten::Config conf;
+    conf.complete_all_sends = complete_all_sends;
     // conf.max_num_aggregation_buffers = std::numeric_limits<std::size_t>::max();
     auto queue = briefkasten::BufferedMessageQueueBuilder<int>(conf)
                      .with_merger(briefkasten::aggregation::SentinelMerger<int>(-1))
@@ -66,7 +67,7 @@ TEST(BufferedQueueTest, workloop) {
     comm.barrier();
 }
 
-TEST(BufferedQueueTest, workloop_indirect) {
+void run_workloop_indirect(bool complete_all_sends) {
     // each rank generates a fixed number of tasks, consisting of integer ranges:
     // the first value is the time-to-live, the second value is the number of hops, followed by the list of ranks this
     // task has been forwarded to. For each task, each rank draws a random branching factor r between 1 and 4, appends
@@ -86,6 +87,7 @@ TEST(BufferedQueueTest, workloop_indirect) {
     }
 
     briefkasten::Config conf;
+    conf.complete_all_sends = complete_all_sends;
     // bounded aggregation buffers (default): the two-queue indirection must work without the unbounded workaround.
     briefkasten::IndirectionAdapter queue{
         briefkasten::BufferedMessageQueueBuilder<int>(conf)
@@ -119,5 +121,20 @@ TEST(BufferedQueueTest, workloop_indirect) {
         }
     } while (!queue.terminate(on_message));
     comm.barrier();
+}
+TEST(BufferedQueueTest, workloop) {
+    run_workloop(false);
+}
+
+TEST(BufferedQueueTest, workloop_complete_all_sends) {
+    run_workloop(true);
+}
+
+TEST(BufferedQueueTest, workloop_indirect) {
+    run_workloop_indirect(false);
+}
+
+TEST(BufferedQueueTest, workloop_indirect_complete_all_sends) {
+    run_workloop_indirect(true);
 }
 // NOLINTEND(*-magic-numbers)

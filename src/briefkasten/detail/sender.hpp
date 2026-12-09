@@ -75,8 +75,12 @@ public:
 
     auto progress_sending(SendFinishedCallback<MessageContainer> auto&& on_finished_sending) {
         constexpr bool move_back_buffer = std::invocable<decltype(on_finished_sending), std::size_t, MessageContainer>;
-        // check for finished sends and try starting new ones
-        bool any_completed = request_pool_.test_any([&](int completed_request_index) {
+        // check for finished sends and try starting new ones: one per call (MPI_Testany), or with
+        // complete_all_sends every finished one (MPI_Testsome), so a burst of backlogged sends does not drain at
+        // one per poll
+        bool any_completed = false;
+        auto on_complete = [&](int completed_request_index) {
+            any_completed = true;
             std::optional<ActiveSend>& completed_send = active_sends_[completed_request_index];
             KASSERT(completed_send.has_value());
             std::size_t receipt = completed_send->receipt;
@@ -93,7 +97,12 @@ public:
                 start_send(std::move(send_backlog_.front()), request->second, request->first);
                 send_backlog_.pop_front();
             }
-        });
+        };
+        if (complete_all_sends_) {
+            request_pool_.test_some(on_complete);
+        } else {
+            request_pool_.test_any(on_complete);
+        }
         // fill the remaining slots if possible
         drain_send_backlog();
         return any_completed;
@@ -103,6 +112,11 @@ public:
     /// current backlog size is harmless (no further messages are buffered until it drains below the new cap).
     void set_send_backlog_capacity(std::size_t send_backlog_capacity) {
         send_backlog_capacity_ = send_backlog_capacity;
+    }
+
+    /// Complete every finished send per progress call (MPI_Testsome) instead of one (MPI_Testany).
+    void complete_all_sends(bool enable) {
+        complete_all_sends_ = enable;
     }
 
     [[nodiscard]] bool has_capacity() const {
@@ -185,6 +199,7 @@ private:
     std::vector<std::optional<ActiveSend>> active_sends_;
     std::deque<PendingSend> send_backlog_;
     std::size_t send_backlog_capacity_;
+    bool complete_all_sends_ = false;
     int next_receipt_id_ = 0;
     std::size_t num_immediate_sends_ = 0;
     std::size_t num_backlogged_sends_ = 0;

@@ -283,6 +283,10 @@ public:
         return sender_.has_capacity();
     }
 
+    void complete_all_sends(bool enable) {
+        sender_.complete_all_sends(enable);
+    }
+
     void set_send_backlog_capacity(std::size_t send_backlog_capacity) {
         sender_.set_send_backlog_capacity(send_backlog_capacity);
     }
