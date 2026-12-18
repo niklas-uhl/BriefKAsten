@@ -1505,6 +1505,13 @@ private:
         }
         std::size_t kept = 0;
         for (std::size_t i = 0; i < parked_peers_.size(); ++i) {
+            if (!queue_.has_send_capacity()) {
+                // No peer can send now: keep the rest as it is. This runs on every poll, and there may be up to p
+                // parked peers.
+                parked_peers_.erase(parked_peers_.begin() + static_cast<std::ptrdiff_t>(kept),
+                                    parked_peers_.begin() + static_cast<std::ptrdiff_t>(i));
+                return;
+            }
             PEID receiver = parked_peers_[i];
             auto it = parked_.find(receiver);
             if (it == parked_.end()) {
